@@ -17,11 +17,12 @@
  * is piped via stdin directing the model to write and run a classification script
  * using Bash.
  *
- * Prompt approach (v4 — semantic classification, harness-aware):
- * Separate prompts for VoltCode and Claude Code. Both describe the task as
- * semantic classification (not regex pattern matching). VoltCode's prompt
- * lets it use LCM + sub-agents to classify questions natively. Claude Code's
- * prompt keeps a workflow structure since it can't leverage LCM.
+ * Prompt approach (v5 — unified semantic classification prompt):
+ * Identical task prompt for both VoltCode and Claude Code. Both receive the
+ * same dataset format, label definitions, anti-regex semantic classification
+ * requirement, cache path contract, and output format without prescribing
+ * harness-specific tool pipelines (e.g. llm_map vs custom scripts). Each
+ * harness chooses its own tools and execution strategy under the same prompt.
  *
  * Previous approaches (archived):
  * - v3: Unified prompt for both runners, told model to "implement a classifier
@@ -491,134 +492,16 @@ function buildTaskHints(task: OolongTask): string[] {
 }
 
 /**
- * Build VoltCode-specific task prompt for OOLONG evaluation.
+ * Build a unified OOLONG evaluation prompt shared identically by all runners
+ * (VoltCode and Claude Code).
  *
- * This is the v4 "semantic classification" approach. Instead of telling the
- * model to write a regex classifier (which produces brittle, inaccurate rules),
- * we describe the task as what it actually is: a semantic classification problem.
- * VoltCode's LCM system + sub-agents can process the full dataset natively —
- * the model should read and classify each question using its own understanding,
- * not write a script to approximate it.
+ * Describes the dataset, label definitions, semantic-classification requirement,
+ * per-runner cache contract, and exact answer format without prescribing
+ * harness-specific tools or pipelines, ensuring an apples-to-apples comparison.
  *
  * @param cacheSuffix - runner-specific suffix to prevent cache sharing between runners
  */
-function buildVoltCodePrompt(task: OolongTask, contextFile: string, cacheSuffix: string): string {
-  const question = task.question.trim()
-  const cachePath = contextFile.replace(/\.txt$/, `.${cacheSuffix}.labels.db`)
-  const taskHints = buildTaskHints(task)
-  const hintBlock = taskHints.length > 0 ? "\nTask hints:\n" + taskHints.map((h) => `- ${h}`).join("\n") : ""
-
-  const classificationInstructions = [
-    "Your task: classify every question in the file into one of the 6 labels above,",
-    "then answer the aggregate question below using exact counts from your classification.",
-    "",
-    "IMPORTANT: Do NOT write a regex or keyword-based classifier. Regex classifiers produce",
-    "terrible results on this data. Each question must be classified SEMANTICALLY by an LLM",
-    "that understands what the question is asking.",
-    "",
-    "You MUST write scripts and execute them using your tools (Write tool to create files,",
-    "Bash tool to run them). Do NOT simulate or imagine execution.",
-    "",
-    "IMPORTANT: The Write tool may report LSP/TypeScript diagnostic errors after writing a file.",
-    "IGNORE THESE ERRORS — they are cosmetic. The script will run correctly with `bun run`.",
-    "Do NOT try to fix LSP errors. Just write the file and immediately run it.",
-    "",
-    "REQUIRED APPROACH — use the llm_map tool (NOT agentic_map) with BATCHED classification,",
-    "then load results into SQLite for querying:",
-    "You MUST call the tool named 'llm_map'. Do NOT use 'agentic_map' — it is much slower.",
-    "",
-    "Step 1 — Parse the context file into batched JSONL:",
-    "  Write a TypeScript script for Bun that parses the context file line by line,",
-    "  extracts items matching the format 'Date: ... || User: <id> || Instance: <question>',",
-    "  groups them into batches of 10, and writes a JSONL file where EACH LINE is a batch:",
-    '  {"batch_index": 0, "items": [{"date": "...", "user": "...", "question": "..."}, ...up to 10]}',
-    "  IMPORTANT: Each item MUST include the date, user, AND question fields.",
-    "  Do NOT try to read the context file with the Read tool — it is too large.",
-    "  After writing the script, IMMEDIATELY run it with: bun run <script-path>",
-    "",
-    "Step 2 — Classify all batches with llm_map:",
-    "  Call the llm_map tool to classify all batches in parallel:",
-    "  - input_path: the batched JSONL file from step 1",
-    "  - output_path: a JSONL output file for classification results",
-    "  - prompt: the full label definitions above + instruction to classify EVERY question in the",
-    "    batch's 'items' array. Return a 'labels' array with one label per item, in the SAME ORDER.",
-    '  - output_schema: {"type":"object","properties":{"labels":{"type":"array","items":{"type":"string","enum":' +
-      '["abbreviation","numeric value","human being","location","description and abstract concept","entity"]}}},' +
-      '"required":["labels"]}',
-    "  - effort: 'low'",
-    "  - concurrency: 16",
-    "  - timeout_seconds: 300",
-    "  This reduces ~3000 LLM calls to ~300 batched calls, which is MUCH faster.",
-    "",
-    "Step 3 — Load classifications into SQLite:",
-    "  Write a TypeScript script for Bun that:",
-    "  a) Reads the batched JSONL from step 1 (to get date, user for each item)",
-    "  b) Reads the llm_map output JSONL from step 2 (to get the labels array per batch)",
-    "  c) Zips them together to produce one row per item: {date, user, label}",
-    "  d) Creates a SQLite database at the cache path with a table:",
-    "     CREATE TABLE labels (date TEXT, user TEXT, label TEXT)",
-    "  e) Inserts every row into the table",
-    "  f) Creates indexes: CREATE INDEX idx_label ON labels(label);",
-    "     CREATE INDEX idx_user ON labels(user);",
-    "  Use bun:sqlite (built into Bun) for database access. Run it immediately with bun run.",
-    "",
-    "IMPORTANT: After llm_map completes (or even if it reports a timeout), IMMEDIATELY check if the",
-    "output file exists. If it does, proceed to step 3 regardless of any timeout message.",
-    "Do NOT stop or output reasoning text — go straight to writing and running the loader script.",
-    "",
-    "Step 4 — Query the database to answer the question:",
-    "  Write a short TypeScript script that opens the SQLite database at the cache path",
-    "  and runs SQL queries to answer the question below. Use bun:sqlite.",
-    "  Print the answer to stdout. Run it with bun run.",
-  ]
-
-  return [
-    "You are given a dataset file containing thousands of questions with metadata.",
-    `File: ${contextFile}`,
-    "",
-    "The file begins with a short header (a few lines of instructions), followed by the data rows.",
-    "Each data row has the format:",
-    "  Date: <date> || User: <id> || Instance: <question text>",
-    "",
-    ...LABEL_DEFINITIONS,
-    "",
-    ...classificationInstructions,
-    "",
-    "Caching:",
-    `  Cache path: ${cachePath}`,
-    `  If ${cachePath} already exists AND is non-empty (a valid SQLite database), skip steps 1-3.`,
-    "  Just go directly to step 4 — open the database and query it to answer the question.",
-    "  If it does not exist, run steps 1-3 to create and populate the database.",
-    `  CRITICAL: Save the SQLite database to EXACTLY this path: ${cachePath}`,
-    "  Do NOT use checkpoint files, progress files, or any other intermediate files as the final cache.",
-    "  After creating the database, verify the file exists and is non-empty with a real Bash tool call.",
-    "",
-    "Do NOT guess or approximate. Classify every question and compute exact counts.",
-    "Complete all tool execution (writing scripts, running them, reading results) before giving your final answer.",
-    hintBlock,
-    "",
-    "Question:",
-    question,
-    "",
-    "CRITICAL: Do NOT output any text until you have finished ALL tool calls. Every response you",
-    "give MUST include at least one tool call until the final answer. If you output text without",
-    "a tool call, the session will end and your answer will be scored. Do not narrate what you",
-    "plan to do — just do it by calling tools.",
-    "",
-    "After completing classification and reading the results, output ONLY the answer. No explanation.",
-  ].join("\n")
-}
-
-/**
- * Build Claude Code task prompt for OOLONG evaluation.
- *
- * Standard prompt — describes the data, labels, and question. Does NOT
- * prescribe a solution method. Claude Code is free to approach it however
- * it wants (regex, LLM API calls, reading in context, etc.).
- *
- * @param cacheSuffix - runner-specific suffix to prevent cache sharing between runners
- */
-function buildClaudeCodePrompt(task: OolongTask, contextFile: string, cacheSuffix: string): string {
+function buildOolongPrompt(task: OolongTask, contextFile: string, cacheSuffix: string): string {
   const question = task.question.trim()
   const cachePath = contextFile.replace(/\.txt$/, `.${cacheSuffix}.labels.json`)
   const taskHints = buildTaskHints(task)
@@ -637,13 +520,17 @@ function buildClaudeCodePrompt(task: OolongTask, contextFile: string, cacheSuffi
     "Your task: classify every question in the file into one of the 6 labels above,",
     "then answer the aggregate question below using exact counts from your classification.",
     "",
+    "IMPORTANT: Do NOT use a brittle regex or keyword-based classifier. Classify each question",
+    "semantically using your available tools and reasoning capabilities.",
+    "",
     "Caching:",
     `  Cache path: ${cachePath}`,
-    `  If ${cachePath} already exists, load it and do NOT re-classify.`,
-    "  If it does not exist, classify all questions and save results as JSON:",
+    `  If ${cachePath} already exists and is non-empty, load it and do NOT re-classify.`,
+    "  If it does not exist, classify all questions and save results to that exact path as JSON:",
     '  {"total": N, "counts": {"label": count, ...}, "by_user": {"userID": {"label": count, ...}}}',
     "",
     "Do NOT guess or approximate. Classify every question and compute exact counts.",
+    "Complete all tool execution before giving your final answer.",
     hintBlock,
     "",
     "Question:",
@@ -863,7 +750,7 @@ export namespace Oolong {
           throw new Error(`No context file for contextWindowId=${task.contextWindowId}`)
         }
 
-        const prompt = buildVoltCodePrompt(task, contextFile, "voltcode")
+        const prompt = buildOolongPrompt(task, contextFile, "voltcode")
 
         // Build model args - prefer backend over model
         const effectiveModel = getEffectiveModel(config)
@@ -1127,7 +1014,7 @@ export namespace Oolong {
           cwFirstTaskDone.add(task.contextWindowId)
           const contextFile = this.contextFiles.get(task.contextWindowId)
           if (contextFile) {
-            const cachePath = contextFile.replace(/\.txt$/, ".voltcode.labels.db")
+            const cachePath = contextFile.replace(/\.txt$/, ".voltcode.labels.json")
             try {
               await fs.access(cachePath)
               const stat = await fs.stat(cachePath)
@@ -1212,7 +1099,7 @@ export namespace Oolong {
 
   /**
    * Claude Code runner — uses the `claude` CLI (Claude Code) as the agentic harness.
-   * Same prompt as VoltCode but stripped of VoltCode/LCM-specific references.
+   * Uses the exact same unified `buildOolongPrompt` as VoltCodeRunner.
    * Claude Code has bash + file tools, so the model can write/run classifiers.
    *
    * Usage:
@@ -1294,7 +1181,7 @@ export namespace Oolong {
           throw new Error(`No context file for contextWindowId=${task.contextWindowId}`)
         }
 
-        const prompt = buildClaudeCodePrompt(task, contextFile, "claude-code")
+        const prompt = buildOolongPrompt(task, contextFile, "claude-code")
         const timeout = config.timeout ?? DEFAULT_TIMEOUT
 
         // Build model args - prefer backend over model
